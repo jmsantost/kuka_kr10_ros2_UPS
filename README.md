@@ -52,6 +52,9 @@ La historia completa del desarrollo, las decisiones y los problemas encontrados 
 | `config/home.yaml` | Posición home para el visor de URDF |
 | `launch/` | `moveit.launch.py`, `bridge.launch.py`, `view_robot.launch.py` |
 | `tools/kvp_sim.py` | Simulador de KUKAVARPROXY + KRL para probar sin robot |
+| `tools/benchmark.py` | Experimentos de rendimiento (latencia, respuesta, senoide, trayectorias, repetibilidad) |
+| `tools/plot_benchmark.py` | Gráficas de los experimentos (PNG y PDF) |
+| `docs/estado_del_arte.md` | Revisión de trabajos relacionados y aportación ([referencias.bib](docs/referencias.bib)) |
 | `test/` | Tests automáticos (pytest) contra el simulador |
 | `.github/workflows/ci.yml` | CI: compila y ejecuta los tests en cada push |
 
@@ -294,6 +297,23 @@ PROG=ROS_STREAM python3 ~/kuka_ws/src/kuka_kr10_ros2_UPS/tools/kvp_sim.py &
 ros2 launch kuka_bridge moveit.launch.py robot_ip:=127.0.0.1 robot_port:=17000 \
     allow_motion:=true protocol:=stream
 ```
+
+### Medidas de rendimiento
+
+[tools/benchmark.py](tools/benchmark.py) mide sobre el robot real, a través del bridge (con todas
+sus validaciones), mientras registra `$AXIS_ACT` con una conexión propia. Los movimientos son
+relativos a la posición actual y piden confirmación (`--dry-run` para verlos sin mover).
+
+```bash
+python3 tools/benchmark.py latency -n 2000                         # no mueve
+python3 tools/benchmark.py response -n 20 --label stream_ov30
+python3 tools/benchmark.py sine --label stream_ov30                # A3, 0.2 rad, 0.2 rad/s
+python3 tools/benchmark.py path --shape zigzag --label stream_ov30
+python3 tools/benchmark.py repeat -n 10 --label stream_ov30
+python3 tools/plot_benchmark.py ~/kuka_benchmarks/*_path_*         # graficas y comparativa
+```
+
+Metodología y relación con trabajos previos: [docs/estado_del_arte.md](docs/estado_del_arte.md).
 
 ### Tests automáticos
 
