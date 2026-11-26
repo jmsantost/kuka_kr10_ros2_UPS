@@ -117,10 +117,11 @@ def path_deviation(actual, desired):
 class AxisLogger(threading.Thread):
     """Lee la posicion de los ejes en bucle con su propia conexion KVP."""
 
-    def __init__(self, ip, port, var='$AXIS_ACT_MEAS'):
+    def __init__(self, ip, port, var='$AXIS_ACT_MEAS', hz=0.0):
         super().__init__(daemon=True)
         self.client = KvpClient(ip, port)
         self.var = var
+        self.period = 1.0 / hz if hz > 0 else 0.0   # 0 = lo mas rapido posible
         self.samples = []          # (t, [a1..a6], duracion_peticion)
         self.lock = threading.Lock()
         self.running = True
@@ -138,6 +139,8 @@ class AxisLogger(threading.Thread):
             t1 = time.monotonic()
             with self.lock:
                 self.samples.append((t1, axes, t1 - t0))
+            if self.period:
+                time.sleep(max(0.0, self.period - (time.monotonic() - t0)))
 
     def latest(self):
         with self.lock:
@@ -167,6 +170,13 @@ class Bridge:
         self.client = ActionClient(self.node, FollowJointTrajectory, ACTION)
         if not self.client.wait_for_server(timeout_sec=10.0):
             raise RuntimeError(f'no esta el action server {ACTION}: lanza el bridge')
+        from std_msgs.msg import String
+        self.timings = {}       # goal_id -> marcas de tiempo del bridge (/kuka_bridge/timing)
+        self.last_timing = None
+        self.node.create_subscription(
+            String, '/kuka_bridge/timing',
+            lambda m: self.timings.__setitem__(json.loads(m.data)['goal_id'],
+                                               json.loads(m.data)), 10)
 
     def _wait(self, future, timeout=None):
         self.rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout)
@@ -190,7 +200,14 @@ class Bridge:
         if not handle.accepted:
             return t_send, time.monotonic(), -100, 'goal rechazado (bridge ocupado?)'
         res = self._wait(handle.get_result_async()).result
-        return t_send, time.monotonic(), res.error_code, res.error_string
+        t_done = time.monotonic()
+        # Marcas de tiempo del bridge (las publica al terminar el goal; bridges antiguos no)
+        gid = bytes(handle.goal_id.uuid).hex()
+        end = time.monotonic() + 1.0
+        while gid not in self.timings and time.monotonic() < end:
+            self.rclpy.spin_once(self.node, timeout_sec=0.05)
+        self.last_timing = self.timings.pop(gid, None)
+        return t_send, t_done, res.error_code, res.error_string
 
     def close(self):
         self.node.destroy_node()
@@ -292,7 +309,8 @@ class MotionExperiment(Experiment):
         trajectories = self.plan(start)
         if not self.confirm(trajectories):
             return 0
-        logger = AxisLogger(self.args.robot_ip, self.args.robot_port, self.args.axis_var)
+        logger = AxisLogger(self.args.robot_ip, self.args.robot_port, self.args.axis_var,
+                            self.args.log_hz)
         bridge = Bridge()
         logger.start()
         time.sleep(0.5)
@@ -316,6 +334,12 @@ class MotionExperiment(Experiment):
         final = logger.latest()[1]
         ev = {'tag': tag, 't_send': t_send, 't_move': t_move, 't_done': t_done,
               'code': code, 'text': text, 'final_err_deg': dist(final, traj[-1])}
+        bt = bridge.last_timing
+        if bt:
+            for k in ('t_goal', 't_execute', 't_validated', 't_checked', 't_command'):
+                if k in bt:
+                    ev['b' + k] = bt[k]
+            ev['kvp_ops_before_command'] = bt.get('kvp_ops_before_command')
         self.events.append(ev)
         if code != 0:
             print(f'  {tag}: ERROR del bridge ({code}): {text}')
@@ -387,6 +411,25 @@ class Response(MotionExperiment):
         summary = {'response_s': stats(resp), 'total_s': stats(total),
                    'ok': len(resp) == len(trajectories)}
         print(f'Tiempo de respuesta: {fmt_stats(summary["response_s"])}')
+        # Desglose con las marcas del bridge (mismo reloj monotonic del PC)
+        phases = [('ros_goal', 't_send', 'bt_goal'),          # cliente -> bridge (acepta)
+                  ('ros_accept_execute', 'bt_goal', 'bt_execute'),
+                  ('validation', 'bt_execute', 'bt_validated'),  # lee $AXIS_ACT, valida, RDP
+                  ('controller_check', 'bt_validated', 'bt_checked'),  # modo, programa, estado
+                  ('protocol_writes', 'bt_checked', 'bt_command'),     # cola / COM_ACTION
+                  ('robot_start', 'bt_command', 't_move')]       # KRL + arranque + umbral
+        evs = [e for e in self.events if e.get('code') == 0 and e.get('t_move')
+               and all(k in e for _, a, b in phases for k in (a, b))]
+        if evs:
+            summary['breakdown_s'] = {n: stats([e[b] - e[a] for e in evs]) for n, a, b in phases}
+            summary['kvp_ops_before_command'] = stats(
+                [e['kvp_ops_before_command'] for e in evs])
+            print('Desglose (mediana, ms):  ' + '  '.join(
+                f"{n} {summary['breakdown_s'][n]['median'] * 1000:.1f}" for n, _, _ in phases))
+            print(f"Operaciones KVP antes de la orden: "
+                  f"{summary['kvp_ops_before_command']['median']:.0f}")
+        else:
+            print('Sin marcas de tiempo del bridge (bridge sin instrumentar?)')
         return summary
 
 
@@ -724,7 +767,8 @@ class MoveItCycle(MotionExperiment):
             trajs = [pl['points'] for pl in plans] * self.args.n
             if not self.confirm(trajs):
                 return 0
-            logger = AxisLogger(self.args.robot_ip, self.args.robot_port, self.args.axis_var)
+            logger = AxisLogger(self.args.robot_ip, self.args.robot_port, self.args.axis_var,
+                            self.args.log_hz)
             logger.start()
             time.sleep(0.5)
             try:
@@ -832,6 +876,9 @@ def main():
         parser.add_argument('--axis-var', default=d('$AXIS_ACT_MEAS'),
                             help='variable registrada: $AXIS_ACT_MEAS (encoders) o $AXIS_ACT '
                                  '(posicion comandada)')
+        parser.add_argument('--log-hz', type=float, default=d(0.0),
+                            help='frecuencia del registro de ejes (0 = maxima). El registro '
+                                 'comparte KUKAVARPROXY con el bridge y puede frenarlo')
         parser.add_argument('--dt', type=float, default=d(0.1),
                             help='paso de tiempo entre puntos (s)')
 

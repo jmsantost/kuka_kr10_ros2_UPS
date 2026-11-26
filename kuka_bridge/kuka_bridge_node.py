@@ -27,6 +27,7 @@ Seguridad:
   Para parar: soltar el pulsador de habilitacion.
 """
 
+import json
 import math
 import threading
 import time
@@ -38,6 +39,7 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallb
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
+from std_msgs.msg import String
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from kuka_bridge.kvp_client import KvpClient, KvpError, format_e6axis, parse_axes
@@ -86,10 +88,14 @@ class KukaBridge(Node):
         self.lock = threading.Lock()   # un solo cliente para timer y action
         self.busy = False
         self.last_deg = None
+        self.timing = {}   # marcas de tiempo del goal en curso (ver _publish_timing)
 
         self.lower, self.upper = self._load_limits()
 
         self.js_pub = self.create_publisher(JointState, 'joint_states', 10)
+        # Marcas de tiempo por goal (time.monotonic, reloj comun a todos los procesos del
+        # PC) para desglosar la latencia: ver tools/benchmark.py
+        self.timing_pub = self.create_publisher(String, '~/timing', 10)
         self.create_timer(1.0 / rate, self._publish_joint_states,
                           callback_group=MutuallyExclusiveCallbackGroup())
         self.action_server = ActionServer(
@@ -119,12 +125,29 @@ class KukaBridge(Node):
 
     # --- comunicacion ---------------------------------------------------
     def _read(self, var):
+        self._count_kvp()
         with self.lock:
             return self.client.read(var)
 
     def _write(self, var, value):
+        self._count_kvp()
         with self.lock:
             return self.client.write(var, value)
+
+    def _mark(self, name):
+        if name not in self.timing:
+            self.timing[name] = time.monotonic()
+
+    def _count_kvp(self):
+        # Solo las del goal en curso (no las lecturas del timer de /joint_states)
+        t = self.timing
+        if t.get('thread') == threading.get_ident() and 't_command' not in t:
+            t['kvp_ops_before_command'] += 1
+
+    def _publish_timing(self):
+        if 'goal_id' in self.timing:
+            data = {k: v for k, v in self.timing.items() if k != 'thread'}
+            self.timing_pub.publish(String(data=json.dumps(data)))
 
     def _read_axes(self):
         deg = parse_axes(self._read('$AXIS_ACT'))
@@ -165,13 +188,18 @@ class KukaBridge(Node):
 
     # --- FollowJointTrajectory --------------------------------------------
     def _on_goal(self, _goal):
+        t = time.monotonic()
         if self.busy:
             self.get_logger().warn('Goal rechazado: ya hay una trayectoria en curso')
             return GoalResponse.REJECT
         self.busy = True
+        self.timing = {'t_goal': t, 'kvp_ops_before_command': 0}
         return GoalResponse.ACCEPT
 
     def _execute(self, goal_handle):
+        self.timing['t_execute'] = time.monotonic()
+        self.timing['goal_id'] = bytes(goal_handle.goal_id.uuid).hex()
+        self.timing['thread'] = threading.get_ident()
         try:
             return self._run_trajectory(goal_handle)
         except KvpError as e:
@@ -180,6 +208,7 @@ class KukaBridge(Node):
             return self._result(Result.PATH_TOLERANCE_VIOLATED, f'comunicacion: {e}')
         finally:
             self.busy = False
+            self._publish_timing()
 
     def _run_trajectory(self, goal_handle):
         traj = goal_handle.request.trajectory
@@ -224,6 +253,7 @@ class KukaBridge(Node):
         # 3. Simplificar: un PTP es una recta en espacio articular, asi que los
         #    puntos alineados (a menos de path_tolerance_deg) sobran
         waypoints = simplify_path([current] + points, self.path_tol)[1:]
+        self._mark('t_validated')
 
         shown = list(enumerate(waypoints))
         if len(shown) > 6:
@@ -239,6 +269,7 @@ class KukaBridge(Node):
                               'allow_motion=false: no se envio nada al robot')
 
         not_ready = self._check_controller()
+        self._mark('t_checked')
         if not_ready:
             return self._fail(goal_handle, Result.INVALID_GOAL, f'no enviado: {not_ready}')
 
@@ -265,6 +296,7 @@ class KukaBridge(Node):
             self.get_logger().info(f'PTP {k + 1}/{len(waypoints)}')
             self._write('COM_E6AXIS', format_e6axis(wp))
             self._write('COM_ACTION', '1')
+            self._mark('t_command')
 
             t0 = time.monotonic()
             while self._read('COM_ACTION').strip() != b'0':
@@ -340,6 +372,7 @@ class KukaBridge(Node):
             slot = (seq - 1) % BUF_SIZE + 1
             self._write(f'COM_BUF[{slot}]', format_e6axis(waypoints[seq - base - 1]))
         self._write('COM_WR', str(first))
+        self._mark('t_command')
 
         sent, last_rd = first, rd
         last_axes = self._read_axes()
