@@ -152,6 +152,21 @@ def test_stream_chains_with_c_ptp_and_stops_on_last(bridge):
     assert 'seq 3' not in out          # simplificado a 2 waypoints
 
 
+@pytest.mark.parametrize('protocol,prog', [('stream', 'ROS_STREAM'), ('single', 'ROS_SERVER')])
+def test_out_and_back_waits_for_motion(bridge, protocol, prog):
+    # Trayectoria que vuelve al inicio (como la senoide): el destino final coincide con
+    # la posicion de partida. No se puede dar por terminada antes de que el robot se mueva.
+    step = 0.5
+    h = bridge(sim_env={'PROG': prog, 'STEP_S': step}, protocol=protocol)
+    out = [6, -90, 90, 0, 0, 0]
+    t0 = time.monotonic()
+    _, result = h.send(line(HOME, out, 6) + line(out, HOME, 6))
+    elapsed = time.monotonic() - t0
+    assert result.error_code == Result.SUCCESSFUL, result.error_string
+    assert elapsed >= 2 * step * 0.9, f'terminado en {elapsed:.2f} s sin esperar al robot'
+    assert approx_axes(h.robot_axes(), HOME)
+
+
 def test_unordered_joint_names_are_mapped(bridge):
     h = bridge()
     target = [5, -88, 90, 0, 3, 0]

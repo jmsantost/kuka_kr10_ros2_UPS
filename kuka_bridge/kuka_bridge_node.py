@@ -319,10 +319,29 @@ class KukaBridge(Node):
         window = min(max(int(self.stream_window), 1), BUF_SIZE - 1)
         final = waypoints[-1]
 
+        # COM_RD avanza al PLANIFICAR, no al llegar: si el destino final coincide con
+        # la posicion de partida (ida y vuelta), "COM_RD >= ultimo y en destino" se
+        # cumple antes de que el robot arranque. Exigir ademas que se haya alejado del
+        # inicio al menos una parte de lo que pide la trayectoria (C_PTP recorta las
+        # esquinas, por eso no el 100 %).
+        start = self._read_axes()
+        reach = max(max(abs(a - b) for a, b in zip(wp, start)) for wp in waypoints)
+        need_reach = 0.25 * reach if reach > self.goal_tol else 0.0
+        max_seen = 0.0
+
         self._write('COM_LAST', str(last))
         self.get_logger().info(f'Stream: secuencias {base + 1}..{last}')
 
-        sent, last_rd = base, rd
+        # Primer bloque: llenar el buffer y publicarlo con UNA escritura de COM_WR.
+        # Si se publica punto a punto, el robot (parado) arranca el primer PTP antes
+        # de que llegue el segundo y ya no puede aproximarlo: para en el punto 1.
+        first = min(last, base + window)
+        for seq in range(base + 1, first + 1):
+            slot = (seq - 1) % BUF_SIZE + 1
+            self._write(f'COM_BUF[{slot}]', format_e6axis(waypoints[seq - base - 1]))
+        self._write('COM_WR', str(first))
+
+        sent, last_rd = first, rd
         last_axes = self._read_axes()
         progress_t = time.monotonic()
         while True:
@@ -359,11 +378,12 @@ class KukaBridge(Node):
             if rd != last_rd or moving:
                 progress_t = now
             last_rd, last_axes = rd, axes
+            max_seen = max(max_seen, max(abs(a - b) for a, b in zip(axes, start)))
 
             # El ultimo PTP es exacto: esperar a que el robot este parado en destino,
             # no solo dentro de la tolerancia mientras aun entra
             err = max(abs(a - b) for a, b in zip(axes, final))
-            if rd >= last and err <= self.goal_tol and not moving:
+            if rd >= last and err <= self.goal_tol and not moving and max_seen >= need_reach:
                 goal_handle.succeed()
                 self.get_logger().info(f'Trayectoria completada (error {err:.3f} deg)')
                 return self._result(Result.SUCCESSFUL, '')

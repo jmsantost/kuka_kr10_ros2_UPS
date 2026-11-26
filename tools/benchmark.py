@@ -3,7 +3,8 @@
 
 Los movimientos se envian a traves del bridge (action FollowJointTrajectory), asi que
 pasan por todas sus validaciones. En paralelo, una conexion propia a KUKAVARPROXY
-registra $AXIS_ACT lo mas rapido posible, con marca de tiempo del PC.
+registra $AXIS_ACT_MEAS (posicion medida, ver --axis-var) lo mas rapido posible, con
+marca de tiempo del PC.
 
 Requisitos: bridge en marcha (bridge.launch.py o moveit.launch.py con allow_motion:=true)
 y el programa KRL del protocolo arrancado.
@@ -110,11 +111,12 @@ def path_deviation(actual, desired):
 # --- registro de $AXIS_ACT ------------------------------------------------------
 
 class AxisLogger(threading.Thread):
-    """Lee $AXIS_ACT en bucle con su propia conexion KVP."""
+    """Lee la posicion de los ejes en bucle con su propia conexion KVP."""
 
-    def __init__(self, ip, port):
+    def __init__(self, ip, port, var='$AXIS_ACT_MEAS'):
         super().__init__(daemon=True)
         self.client = KvpClient(ip, port)
+        self.var = var
         self.samples = []          # (t, [a1..a6], duracion_peticion)
         self.lock = threading.Lock()
         self.running = True
@@ -124,7 +126,7 @@ class AxisLogger(threading.Thread):
         while self.running:
             t0 = time.monotonic()
             try:
-                axes = parse_axes(self.client.read('$AXIS_ACT'))
+                axes = parse_axes(self.client.read(self.var))
             except KvpError:
                 self.errors += 1
                 time.sleep(0.05)
@@ -221,6 +223,8 @@ class Experiment:
         return info
 
     def current(self):
+        # Para PLANIFICAR se usa la posicion comandada: con la medida, el error del servo
+        # (centesimas de grado) se acumularia de un experimento al siguiente
         return parse_axes(self.kvp.read('$AXIS_ACT'))
 
     def save(self, summary, samples=None):
@@ -284,7 +288,7 @@ class MotionExperiment(Experiment):
         trajectories = self.plan(start)
         if not self.confirm(trajectories):
             return 0
-        logger = AxisLogger(self.args.robot_ip, self.args.robot_port)
+        logger = AxisLogger(self.args.robot_ip, self.args.robot_port, self.args.axis_var)
         bridge = Bridge()
         logger.start()
         time.sleep(0.5)
@@ -328,7 +332,7 @@ class Latency(Experiment):
         reads, writes = [], []
         for _ in range(n):
             t0 = time.monotonic()
-            self.kvp.read('$AXIS_ACT')
+            self.kvp.read(self.args.axis_var)
             reads.append(time.monotonic() - t0)
         # Escritura en COM_LAST: sin efecto con la cola vacia; se restaura al final
         original = self.read('COM_LAST') or '0'
@@ -341,7 +345,7 @@ class Latency(Experiment):
             self.kvp.write('COM_LAST', original)
         summary = {'read_axis_act_s': stats(reads), 'write_int_s': stats(writes),
                    'read_rate_hz': n / sum(reads)}
-        print(f'Lectura $AXIS_ACT : {fmt_stats(summary["read_axis_act_s"])}')
+        print(f'Lectura {self.args.axis_var}: {fmt_stats(summary["read_axis_act_s"])}')
         print(f'Escritura INT     : {fmt_stats(summary["write_int_s"])}')
         print(f'Frecuencia maxima de lectura: {summary["read_rate_hz"]:.0f} Hz')
         os.makedirs(self.outdir, exist_ok=True)
@@ -520,6 +524,9 @@ def main():
                             help='no pedir confirmacion')
         parser.add_argument('--dry-run', action='store_true', default=d(False),
                             help='mostrar sin mover')
+        parser.add_argument('--axis-var', default=d('$AXIS_ACT_MEAS'),
+                            help='variable registrada: $AXIS_ACT_MEAS (encoders) o $AXIS_ACT '
+                                 '(posicion comandada)')
         parser.add_argument('--dt', type=float, default=d(0.1),
                             help='paso de tiempo entre puntos (s)')
 

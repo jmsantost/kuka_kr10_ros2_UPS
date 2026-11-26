@@ -59,22 +59,38 @@ def ros_server():
 
 
 def ros_stream():
+    """Advance run y main run en hilos separados, como en el controlador: COM_RD
+    avanza al PLANIFICAR (hasta $ADVANCE=3 puntos por delante), antes de moverse."""
     V['COM_RD'] = V['COM_WR']
     V['COM_GEN'] = str(int(V['COM_GEN']) + 1)
     planned = []   # (seq, target, exacto)
-    while True:
+    lock = threading.Lock()
+
+    def main_run():
+        while True:
+            with lock:
+                item = planned[0] if planned else None
+            if item:
+                seq, target, exact = item
+                time.sleep(STEP_S)
+                V['$AXIS_ACT'] = target
+                with lock:
+                    planned.pop(0)
+                print(f'seq {seq} {"PTP" if exact else "PTP C_PTP"} -> {target}', flush=True)
+            time.sleep(0.005)
+
+    threading.Thread(target=main_run, daemon=True).start()
+    while True:                                   # advance run
         rd, wr = int(V['COM_RD']), int(V['COM_WR'])
-        if len(planned) < 3 and rd < wr:          # advance run
+        with lock:
+            room = len(planned) < 3
+        if room and rd < wr:
             seq = rd + 1
-            planned.append((seq, V.get(f'COM_BUF[{rd % 16 + 1}]', ''),
-                            seq == int(V['COM_LAST'])))
+            with lock:
+                planned.append((seq, V.get(f'COM_BUF[{rd % 16 + 1}]', ''),
+                                seq == int(V['COM_LAST'])))
             V['COM_RD'] = str(seq)
-        if planned:                               # main run
-            seq, target, exact = planned.pop(0)
-            time.sleep(STEP_S)
-            V['$AXIS_ACT'] = target
-            print(f'seq {seq} {"PTP" if exact else "PTP C_PTP"} -> {target}', flush=True)
-        time.sleep(0.01)
+        time.sleep(0.005)
 
 
 def recv_exact(conn, n):
@@ -97,7 +113,8 @@ def handle(conn):
             if flag == 1:   # escritura
                 val_len = struct.unpack('!H', body[3 + name_len:5 + name_len])[0]
                 V[name] = body[5 + name_len:5 + name_len + val_len].decode()
-            value = V.get(name, '').encode()
+            # $AXIS_ACT_MEAS (encoders): en el simulador es igual a la posicion comandada
+            value = V.get('$AXIS_ACT' if name == '$AXIS_ACT_MEAS' else name, '').encode()
             rsp = struct.pack('!BH', flag, len(value)) + value + b'\x00\x01\x01'
             conn.sendall(struct.pack('!HH', msg_id, len(rsp)) + rsp)
     except (ConnectionError, OSError):
