@@ -15,6 +15,8 @@ Experimentos:
   sine       senoide en un eje (por defecto A3, A=0.2 rad, w=0.2 rad/s, como Arbo 2020)
   path       trayectorias de prueba: duracion y desviacion respecto a la trayectoria pedida
   repeat     repetibilidad del punto final
+  moveit     ciclo pick & place planificado por MoveIt (con la escena de colision):
+             duracion, puntos -> waypoints y desviacion del TCP respecto al plan
 
 Ejemplos:
   python3 tools/benchmark.py latency -n 2000
@@ -22,6 +24,8 @@ Ejemplos:
   python3 tools/benchmark.py sine --label stream_cptp50
   python3 tools/benchmark.py path --shape zigzag --label stream_cptp50
   python3 tools/benchmark.py repeat -n 10
+  python3 tools/benchmark.py moveit -n 5 --label stream_ov30
+  python3 tools/benchmark.py moveit --plans ~/kuka_benchmarks/<carpeta>/plans.json --label single_ov30
 
 Todo movimiento es RELATIVO a la posicion actual y se pide confirmacion antes de mover
 (salvo -y). --dry-run muestra la trayectoria sin enviarla. Resultados en
@@ -513,6 +517,307 @@ class Repeat(MotionExperiment):
         return summary
 
 
+# Obstaculo VIRTUAL (solo en la escena de MoveIt, no existe en la celda): columna sobre
+# el centro de la mesa, entre pick y place, para que MoveIt tenga que rodearla y la
+# trayectoria no sea una recta en espacio articular. Tablero en z = 0.22.
+OBSTACLE = {'name': 'obstaculo_virtual', 'size': (0.30, 0.16, 0.60),
+            'position': (0.62, 0.0, 0.22 + 0.30)}
+
+# Ciclo tipo pick & place sobre la mesa (grados). Herramienta hacia abajo, tool0 a
+# z = 0.60 m (38 cm sobre el tablero): margen para el gripper, que no esta modelado.
+# Comprobadas sin colision con config/scene.yaml (/check_state_validity).
+POSES = {
+    'home':  [0.0, -90.0, 90.0, 0.0, 0.0, 0.0],
+    'pick':  [25.0, -70.0, 100.0, 0.0, 60.0, 0.0],    # tool0 (0.61, -0.29, 0.60)
+    'place': [-25.0, -70.0, 100.0, 0.0, 60.0, 0.0],   # tool0 (0.61, +0.29, 0.60)
+}
+
+
+class MoveItTools:
+    """Planificacion (move_action, plan_only) y cinematica directa (/compute_fk)."""
+
+    def __init__(self, node):
+        from moveit_msgs.action import MoveGroup
+        from moveit_msgs.srv import GetPositionFK
+        from rclpy.action import ActionClient
+        self.node = node
+        self.MoveGroup = MoveGroup
+        self.vel_scaling = 0.1
+        self.plan_client = ActionClient(node, MoveGroup, 'move_action')
+        self.fk_client = node.create_client(GetPositionFK, '/compute_fk')
+        if not self.plan_client.wait_for_server(timeout_sec=10.0) or \
+                not self.fk_client.wait_for_service(timeout_sec=10.0):
+            raise RuntimeError('move_group no responde: lanza moveit.launch.py (no bridge.launch.py)')
+
+    def _wait(self, future, timeout):
+        import rclpy
+        rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout)
+        if not future.done():
+            raise RuntimeError('tiempo de espera agotado (MoveIt)')
+        return future.result()
+
+    @staticmethod
+    def _state(deg):
+        from moveit_msgs.msg import RobotState
+        from sensor_msgs.msg import JointState
+        return RobotState(joint_state=JointState(
+            name=JOINTS, position=[math.radians(v) for v in deg]))
+
+    def plan(self, start, goal, attempts=5, time_s=5.0):
+        """Plan de MoveIt (OMPL, con la escena de colision) de start a goal, en grados."""
+        from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes
+        g = self.MoveGroup.Goal()
+        r = g.request
+        r.group_name = 'manipulator'
+        r.num_planning_attempts = attempts
+        r.allowed_planning_time = time_s
+        # Escalado por defecto del panel MotionPlanning de RViz: la densidad de puntos
+        # es la de un uso normal (el robot ignora los tiempos: velocidad = VEL_PTP x override)
+        r.max_velocity_scaling_factor = self.vel_scaling
+        r.max_acceleration_scaling_factor = self.vel_scaling
+        r.start_state = self._state(start)
+        tol = math.radians(0.01)
+        r.goal_constraints = [Constraints(joint_constraints=[
+            JointConstraint(joint_name=n, position=math.radians(v), tolerance_above=tol,
+                            tolerance_below=tol, weight=1.0) for n, v in zip(JOINTS, goal)])]
+        g.planning_options.plan_only = True
+        handle = self._wait(self.plan_client.send_goal_async(g), 10.0)
+        if not handle.accepted:
+            raise RuntimeError('move_group rechazo la peticion de plan')
+        res = self._wait(handle.get_result_async(), 30.0).result
+        if res.error_code.val != MoveItErrorCodes.SUCCESS:
+            raise RuntimeError(f'MoveIt no pudo planificar (codigo {res.error_code.val})')
+        jt = res.planned_trajectory.joint_trajectory
+        idx = [list(jt.joint_names).index(n) for n in JOINTS]
+        pts = [[math.degrees(p.positions[i]) for i in idx] for p in jt.points]
+        last = jt.points[-1].time_from_start
+        return {'points': pts, 'moveit_duration_s': last.sec + last.nanosec * 1e-9,
+                'planning_time_s': res.planning_time}
+
+    def set_box(self, name, size, position, add=True):
+        """Anade (o quita) una caja de colision en base_link via /apply_planning_scene."""
+        from geometry_msgs.msg import Pose
+        from moveit_msgs.msg import CollisionObject, PlanningScene
+        from moveit_msgs.srv import ApplyPlanningScene
+        from shape_msgs.msg import SolidPrimitive
+        cli = self.node.create_client(ApplyPlanningScene, '/apply_planning_scene')
+        if not cli.wait_for_service(timeout_sec=10.0):
+            raise RuntimeError('no esta /apply_planning_scene')
+        co = CollisionObject(id=name)
+        co.header.frame_id = 'base_link'
+        if add:
+            co.operation = CollisionObject.ADD
+            co.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=list(size))]
+            pose = Pose()
+            pose.position.x, pose.position.y, pose.position.z = position
+            pose.orientation.w = 1.0
+            co.primitive_poses = [pose]
+        else:
+            co.operation = CollisionObject.REMOVE
+        scene = PlanningScene(is_diff=True)
+        scene.world.collision_objects = [co]
+        res = self._wait(cli.call_async(ApplyPlanningScene.Request(scene=scene)), 10.0)
+        if not res.success:
+            raise RuntimeError(f'no se pudo {"anadir" if add else "quitar"} {name}')
+
+    def display(self, plans):
+        """Publica los planes en display_planned_path para verlos animados en RViz."""
+        from moveit_msgs.msg import DisplayTrajectory, RobotTrajectory
+        from rclpy.qos import DurabilityPolicy, QoSProfile
+        from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+        pub = self.node.create_publisher(
+            DisplayTrajectory, 'display_planned_path',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        msg = DisplayTrajectory(trajectory_start=self._state(plans[0]['points'][0]))
+        t = 0.0
+        for pl in plans:
+            jt = JointTrajectory(joint_names=JOINTS)
+            n = len(pl['points'])
+            for k, p in enumerate(pl['points']):
+                pt = JointTrajectoryPoint(positions=[math.radians(v) for v in p])
+                tk = t + pl['moveit_duration_s'] * k / max(1, n - 1)
+                pt.time_from_start.sec = int(tk)
+                pt.time_from_start.nanosec = int((tk - int(tk)) * 1e9)
+                jt.points.append(pt)
+            t += pl['moveit_duration_s']
+            msg.trajectory.append(RobotTrajectory(joint_trajectory=jt))
+        pub.publish(msg)
+        time.sleep(0.5)
+
+    def tcp(self, deg_list):
+        """Posicion de tool0 (m, frame base_link) para cada configuracion."""
+        from moveit_msgs.srv import GetPositionFK
+        out = []
+        for deg in deg_list:
+            req = GetPositionFK.Request()
+            req.header.frame_id = 'base_link'
+            req.fk_link_names = ['tool0']
+            req.robot_state = self._state(deg)
+            p = self._wait(self.fk_client.call_async(req), 5.0).pose_stamped[0].pose.position
+            out.append((p.x, p.y, p.z))
+        return out
+
+
+def cartesian_deviation(actual, planned):
+    """Distancia (m) de cada punto real al camino planificado (polilinea en 3D)."""
+    def seg_dist(p, a, b):
+        ab = [y - x for x, y in zip(a, b)]
+        l2 = sum(d * d for d in ab)
+        t = 0.0 if l2 == 0 else max(0.0, min(1.0, sum((pi - ai) * di
+                                                       for pi, ai, di in zip(p, a, ab)) / l2))
+        return math.dist(p, [ai + t * di for ai, di in zip(a, ab)])
+    if len(planned) == 1:
+        return [math.dist(p, planned[0]) for p in actual]
+    return [min(seg_dist(p, a, b) for a, b in zip(planned, planned[1:])) for p in actual]
+
+
+class MoveItCycle(MotionExperiment):
+    """Ciclo de trayectorias planificadas por MoveIt y ejecutadas a traves del bridge.
+
+    Los planes se calculan una vez y se guardan (plans.json); con --plans se reutilizan,
+    para comparar protocolos/override con EXACTAMENTE las mismas trayectorias.
+    """
+    name = 'moveit'
+
+    def body(self):
+        seq = self.args.cycle.split(',')
+        for s in seq:
+            if s not in POSES:
+                raise RuntimeError(f'pose desconocida "{s}" (hay: {sorted(POSES)})')
+        start = self.current()
+        if dist(start, POSES[seq[0]]) > 0.5:
+            raise RuntimeError(f'el robot no esta en "{seq[0]}" (error {dist(start, POSES[seq[0]]):.2f}'
+                               f' deg): llevalo con  ros2 run kuka_bridge go_home')
+        bridge = Bridge()
+        try:
+            mi = MoveItTools(bridge.node)
+            obstacle = not self.args.no_obstacle
+            self.meta['virtual_obstacle'] = OBSTACLE if obstacle else None
+            if obstacle:
+                mi.set_box(OBSTACLE['name'], OBSTACLE['size'], OBSTACLE['position'])
+                print(f"Obstaculo virtual en la escena de MoveIt: {OBSTACLE}")
+            if self.args.plans:
+                with open(os.path.expanduser(self.args.plans)) as f:
+                    plans = json.load(f)
+                print(f'Planes reutilizados de {self.args.plans}')
+            else:
+                plans = []
+                for a, b in zip(seq, seq[1:]):
+                    pl = self.best_plan(mi, POSES[a], POSES[b])
+                    pl['name'] = f'{a}->{b}'
+                    plans.append(pl)
+            for pl in plans:
+                pl['tcp_planned'] = mi.tcp(pl['points'])
+                zs = [p[2] for p in pl['tcp_planned']]
+                xs = [p[0] for p in pl['tcp_planned']]
+                print(f"  {pl['name']:12s} {len(pl['points']):4d} puntos MoveIt -> "
+                      f"{len(simplify_path([pl['points'][0]] + pl['points'], 0.5)) - 1:2d} "
+                      f"waypoints (duracion MoveIt {pl['moveit_duration_s']:.1f} s)  "
+                      f"TCP z {min(zs):.2f}..{max(zs):.2f} m, x {min(xs):.2f}..{max(xs):.2f} m")
+            mi.display(plans)
+            print('Planes publicados en RViz (display_planned_path): revisa la animacion')
+            os.makedirs(self.outdir, exist_ok=True)
+            with open(os.path.join(self.outdir, 'plans.json'), 'w') as f:
+                json.dump([{k: v for k, v in pl.items() if k != 'tcp_planned'} for pl in plans],
+                          f, indent=1)
+            print(f"Planes guardados en {os.path.join(self.outdir, 'plans.json')}")
+            trajs = [pl['points'] for pl in plans] * self.args.n
+            if not self.confirm(trajs):
+                return 0
+            logger = AxisLogger(self.args.robot_ip, self.args.robot_port, self.args.axis_var)
+            logger.start()
+            time.sleep(0.5)
+            try:
+                summary = self.execute(bridge, logger, mi, plans)
+            finally:
+                logger.stop()
+        finally:
+            try:
+                if not self.args.no_obstacle:
+                    mi.set_box(OBSTACLE['name'], None, None, add=False)
+            except Exception:   # noqa: BLE001  (mi puede no existir si fallo antes)
+                pass
+            bridge.close()
+        summary['logger_rate_hz'] = (len(logger.samples) /
+                                     max(1e-9, logger.samples[-1][0] - logger.samples[0][0])
+                                     if len(logger.samples) > 1 else 0)
+        summary['logger_errors'] = logger.errors
+        self.save(summary, logger.samples)
+        return 0 if summary.get('ok') else 1
+
+    def best_plan(self, mi, start, goal):
+        """OMPL da UN camino valido, no el mejor: planificar varias veces y quedarse con
+        el mas corto en espacio articular, descartando los que llevan el TCP por detras
+        del robot (x < --min-tcp-x) o los que no se pueden ejecutar."""
+        best, tried, rejected = None, 0, 0
+        for _ in range(self.args.plan_tries):
+            tried += 1
+            try:
+                pl = mi.plan(start, goal)
+            except RuntimeError:
+                rejected += 1
+                continue
+            pts = pl['points']
+            if min(x for x, _, _ in mi.tcp(pts[::5] + [pts[-1]])) < self.args.min_tcp_x:
+                rejected += 1
+                continue
+            pl['length_deg'] = sum(math.dist(p, q) for p, q in zip(pts, pts[1:]))
+            if best is None or pl['length_deg'] < best['length_deg']:
+                best = pl
+        if best is None:
+            raise RuntimeError(f'ningun plan valido en {tried} intentos')
+        best['plan_tries'], best['plan_rejected'] = tried, rejected
+        direct = math.dist(start, goal)
+        print(f'    mejor de {tried} planes ({rejected} descartados): '
+              f"{best['length_deg']:.0f} deg de camino articular (recta: {direct:.0f} deg)")
+        return best
+
+    def execute(self, bridge, logger, mi, plans):
+        per = {pl['name']: {'duration': [], 'joint_dev': [], 'tcp_max': [], 'tcp_mean': [],
+                            'final': []} for pl in plans}
+        ok = True
+        for rep in range(self.args.n):
+            for pl in plans:
+                ev, samples = self.run_traj(bridge, logger, pl['points'], f"{pl['name']}#{rep}")
+                if ev['code'] != 0:
+                    ok = False
+                    print('  abortado: el robot puede no estar donde espera el siguiente tramo')
+                    return {'ok': False}
+                actual = [a for _, a, _ in samples]
+                if len(actual) > 300:
+                    actual = actual[::len(actual) // 300 + 1] + [actual[-1]]
+                tcp_dev = cartesian_deviation(mi.tcp(actual), pl['tcp_planned'])
+                jd = path_deviation(actual, pl['points'])
+                r = per[pl['name']]
+                r['duration'].append(ev['t_done'] - ev['t_send'])
+                r['joint_dev'].append(jd['hausdorff'])
+                r['tcp_max'].append(max(tcp_dev))
+                r['tcp_mean'].append(statistics.fmean(tcp_dev))
+                r['final'].append(ev['final_err_deg'])
+                print(f"  {rep + 1}/{self.args.n} {pl['name']:12s} {r['duration'][-1]:5.2f} s  "
+                      f"desviacion TCP max {r['tcp_max'][-1] * 1000:5.1f} mm  "
+                      f"articular {jd['hausdorff']:.2f} deg")
+                time.sleep(self.args.pause)
+        summary = {'ok': ok, 'cycle': self.args.cycle, 'segments': {}}
+        for pl in plans:
+            r = per[pl['name']]
+            summary['segments'][pl['name']] = {
+                'moveit_points': len(pl['points']),
+                'waypoints_after_simplify': len(simplify_path([pl['points'][0]] + pl['points'],
+                                                              0.5)) - 1,
+                'moveit_duration_s': pl['moveit_duration_s'],
+                'duration_s': stats(r['duration']),
+                'joint_hausdorff_deg': stats(r['joint_dev']),
+                'tcp_dev_max_m': stats(r['tcp_max']),
+                'tcp_dev_mean_m': stats(r['tcp_mean']),
+                'final_error_deg': stats(r['final']),
+            }
+        cyc = [sum(per[pl['name']]['duration'][k] for pl in plans) for k in range(self.args.n)]
+        summary['cycle_duration_s'] = stats(cyc)
+        print(f"Ciclo completo: {fmt_stats(summary['cycle_duration_s'], 's', 1)}")
+        return summary
+
+
 def main():
     def common(parser, suppress):
         d = (lambda v: argparse.SUPPRESS) if suppress else (lambda v: v)
@@ -570,9 +875,24 @@ def main():
     s.add_argument('--size', type=float, default=5.0, help='grados del punto B')
     s.add_argument('--pause', type=float, default=1.0, help='espera antes de medir (s)')
 
+    s = sub.add_parser('moveit', help='ciclo pick & place planificado por MoveIt '
+                       '(requiere moveit.launch.py)')
+    s.add_argument('--cycle', default='home,pick,place,home',
+                   help=f'secuencia de poses ({", ".join(POSES)})')
+    s.add_argument('--plans', default='', help='plans.json de una ejecucion anterior '
+                   '(mismas trayectorias para comparar)')
+    s.add_argument('-n', type=int, default=5, help='repeticiones del ciclo')
+    s.add_argument('--pause', type=float, default=1.0)
+    s.add_argument('--plan-tries', type=int, default=15,
+                   help='planes por tramo; se usa el mas corto')
+    s.add_argument('--min-tcp-x', type=float, default=0.15,
+                   help='descartar planes con el TCP por detras de este x (m)')
+    s.add_argument('--no-obstacle', action='store_true',
+                   help='sin el obstaculo virtual (trayectorias en espacio libre)')
+
     args = p.parse_args()
     cls = {'latency': Latency, 'response': Response, 'sine': Sine,
-           'path': Path, 'repeat': Repeat}[args.exp]
+           'path': Path, 'repeat': Repeat, 'moveit': MoveItCycle}[args.exp]
     try:
         return cls(args).run()
     except (KvpError, RuntimeError) as e:
